@@ -1,0 +1,33 @@
+# Configuration for MMS-300M Fongbe Baseline
+model:
+  pretrained_name: "facebook/mms-300m"
+  freeze_feature_encoder: true
+  attention_dropout: 0.1
+  hidden_dropout: 0.1
+  feat_proj_dropout: 0.0
+  mask_time_prob: 0.05
+  layerdrop: 0.1
+
+data:
+  sample_rate: 16000
+  max_duration_sec: 25.0
+  min_duration_sec: 0.5
+  val_split: 0.1
+  stratify_by_speaker: true
+
+training:
+  epochs: 15
+  batch_size: 8
+  gradient_accumulation_steps: 2
+  learning_rate: 0.0001
+  warmup_steps: 500
+  fp16: true
+  save_total_limit: 2
+  metric_for_best_model: "weighted_syllable_wer"
+  greater_is_better: false
+
+frugality_limits:
+  max_disk_mb: 1000.0
+  max_peak_ram_mb: 2048.0
+  max_rtf_single_cpu_thread: 1.0
+  inference_num_threads: 1
