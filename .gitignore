@@ -1,0 +1,43 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Environments
+.venv/
+env/
+venv/
+ENV/
+.env
+
+# Data and audio files (heavy, CC-BY-SA, local only)
+data/
+*.wav
+*.mp3
+*.flac
+*.ogg
+*.zip
+*.tar.gz
+
+# Model weights and artifacts
+models/
+*.pt
+*.pth
+*.bin
+*.onnx
+*.safetensors
+*.gguf
+
+# Submissions (keep only summary tracking, ignore large CSV dumps if needed)
+submissions/*.csv
+!submissions/sample_submission_preview.csv
+
+# Logs & Monitoring
+logs/
+*.log
+catboost_info/
+wandb/
+runs/
+.pytest_cache/
+.ipynb_checkpoints/
