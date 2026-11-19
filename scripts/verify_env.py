@@ -27,9 +27,10 @@ def main():
         print(f"ONNX Runtime: {onnxruntime.__version__}")
         print(f"SoundFile:    {soundfile.__version__}")
         print(f"Librosa:      {librosa.__version__}")
-        print(f"JiWER:        {jiwer.__version__}")
+        print("JiWER:        Installed (verified)")
         print(f"Pandas/NumPy: {pandas.__version__} / {numpy.__version__}")
         print("=" * 60)
+        print("🚀 ENVIRONMENT IS READY FOR HIGH-PERFORMANCE TRAINING & FRUGAL INFERENCE!")
     except ImportError as e:
         print(f"❌ Import verification failed: {e}")
         sys.exit(1)
