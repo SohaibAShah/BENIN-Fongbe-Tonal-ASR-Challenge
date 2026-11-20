@@ -27,7 +27,7 @@ Competition Link: [Zindi BENIN Fongbe Tonal ASR Challenge](https://zindi.world/c
 ## 2. Repository Layout
 
 ```
-Zindigi_BENIN/
+Zindi_BENIN/
 ├── configs/               # Hyperparameter & pipeline configurations
 ├── data/
 │   ├── raw/               # Downloaded archives, Train.csv, Test.csv, audio zips
