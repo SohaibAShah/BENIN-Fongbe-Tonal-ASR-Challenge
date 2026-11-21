@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Fongbe ASR Baseline Fine-Tuning Pipeline.
+Fongbe Tonal ASR Fine-Tuning Pipeline.
 
-Fine-tunes a pretrained speech encoder (default: facebook/w2v-bert-2.0 or facebook/mms-300m)
-with a CTC head on character + tone symbols.
+Fine-tunes a pretrained speech encoder (facebook/w2v-bert-2.0 or facebook/mms-300m)
+with a CTC head on character + tone diacritic symbols.
+Uses 8-bit AdamW (bitsandbytes) + gradient checkpointing + FP16 AMP for memory efficiency on 6GB VRAM.
 Evaluates using official score.py on held-out validation speakers (recommended_validation == 1).
 Exports dynamic INT8 model compliant with Zindi frugality requirements.
 
 Usage:
-    python scripts/train_baseline.py --model_type w2v-bert-2.0 --max_steps 2000
-    python scripts/train_baseline.py --model_type mms-300m --max_steps 2000
+    python scripts/train_baseline.py --model_type w2v-bert-2.0 --max_steps 2000 --batch_size 4 --grad_accum 4
+    python scripts/train_baseline.py --model_type mms-300m --max_steps 2000 --batch_size 8 --grad_accum 2
 """
 
 from __future__ import annotations
@@ -41,11 +42,17 @@ from transformers import (
     get_linear_schedule_with_warmup,
 )
 
+try:
+    import bitsandbytes as bnb
+    HAS_BNB = True
+except ImportError:
+    HAS_BNB = False
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from src.normalize import tonal_target
-from src.score import score
+from src.score import measure
 from src.syllabify import syllabify
 
 logging.basicConfig(
@@ -53,79 +60,78 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)-7s | %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
-logger = logging.getLogger("fongbe_baseline")
+logger = logging.getLogger("fongbe_asr")
 
 
 def length_batches(durations: np.ndarray, batch_size: int, shuffle: bool = True):
     """Sorts utterances by duration and batches adjacent lengths to minimize padding overhead."""
     indices = np.argsort(durations)
-    batches = [indices[i : i + batch_size] for i in range(0, len(indices), batch_size)]
+    batches = [indices[i : i + batch_size].tolist() for i in range(0, len(indices), batch_size)]
     if shuffle:
         random.shuffle(batches)
     return batches
 
 
-class AudioDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, with_labels: bool = True):
+def load_audio(path: str | Path):
+    audio, sr = sf.read(str(path), dtype="float32")
+    assert sr == 16000, f"Expected 16kHz audio, got {sr} in {path}"
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    return audio
+
+
+class SpeechDataset(Dataset):
+    def __init__(self, df: pd.DataFrame, feature_extractor, tokenizer, is_w2v_bert: bool = True, with_labels: bool = True):
         self.paths = df["wav"].tolist()
         self.texts = df["target"].tolist() if with_labels else None
+        self.feature_extractor = feature_extractor
+        self.tokenizer = tokenizer
+        self.is_w2v_bert = is_w2v_bert
 
     def __len__(self):
         return len(self.paths)
 
     def __getitem__(self, idx: int):
-        path = self.paths[idx]
-        audio, sr = sf.read(path, dtype="float32")
-        if audio.ndim > 1:
-            audio = audio.mean(axis=1)
-        item = {"audio": audio, "path": path}
+        audio = load_audio(self.paths[idx])
+        if self.is_w2v_bert:
+            features = self.feature_extractor(audio, sampling_rate=16000).input_features[0]
+            item = {"input_features": features}
+        else:
+            values = self.feature_extractor(audio, sampling_rate=16000).input_values[0]
+            item = {"input_values": values}
+
         if self.texts is not None:
-            item["text"] = self.texts[idx]
+            item["labels"] = self.tokenizer(self.texts[idx]).input_ids
         return item
 
 
-def collate_factory(processor, is_w2v_bert: bool = True):
-    def collate_fn(batch):
-        audios = [b["audio"] for b in batch]
+def make_collate_fn(processor, is_w2v_bert: bool = True):
+    def collate_fn(items):
         if is_w2v_bert:
-            inputs = processor(audios, sampling_rate=16000, return_tensors="pt")
-            out = {
-                "input_features": inputs.input_features,
-                "attention_mask": inputs.attention_mask,
-            }
+            batch = processor.pad([{"input_features": x["input_features"]} for x in items], padding=True, return_tensors="pt")
         else:
-            inputs = processor(audios, sampling_rate=16000, padding=True, return_tensors="pt")
-            out = {
-                "input_values": inputs.input_values,
-                "attention_mask": inputs.attention_mask,
-            }
+            batch = processor.pad([{"input_values": x["input_values"]} for x in items], padding=True, return_tensors="pt")
 
-        if "text" in batch[0]:
-            labels = processor.tokenizer(
-                [b["text"] for b in batch],
-                padding=True,
-                return_tensors="pt",
-            ).input_ids
-            # Mask padding token with -100 for CTC loss
-            pad_id = processor.tokenizer.pad_token_id
-            labels = labels.masked_fill(labels == pad_id, -100)
-            out["labels"] = labels
-
-        return out
+        if "labels" in items[0]:
+            labels = processor.pad(labels=[{"input_ids": x["labels"]} for x in items], padding=True, return_tensors="pt")
+            batch["labels"] = labels["input_ids"].masked_fill(labels.attention_mask.ne(1), -100)
+        return batch
 
     return collate_fn
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train Fongbe Tonal ASR Baseline")
+    parser = argparse.ArgumentParser(description="Train Fongbe Tonal ASR Model")
     parser.add_argument("--model_type", type=str, default="w2v-bert-2.0", choices=["w2v-bert-2.0", "mms-300m"])
-    parser.add_argument("--max_steps", type=int, default=2000, help="Training steps")
+    parser.add_argument("--max_steps", type=int, default=2000, help="Training optimizer steps")
     parser.add_argument("--batch_size", type=int, default=4, help="Batch size per forward pass")
     parser.add_argument("--grad_accum", type=int, default=4, help="Gradient accumulation steps")
     parser.add_argument("--lr", type=float, default=5e-5, help="Learning rate")
     parser.add_argument("--warmup_steps", type=int, default=300, help="Warmup steps")
     parser.add_argument("--max_duration", type=float, default=15.0, help="Max duration in seconds")
-    parser.add_argument("--output_dir", type=str, default="models/baseline", help="Output directory")
+    parser.add_argument("--eval_limit", type=int, default=300, help="Number of validation utterances to score")
+    parser.add_argument("--output_dir", type=str, default="models/w2v_bert_baseline", help="Output directory")
+    parser.add_argument("--use_8bit_adam", action="store_true", default=True, help="Use 8-bit AdamW for low VRAM")
     parser.add_argument("--seed", type=int, default=2026, help="Random seed")
     args = parser.parse_args()
 
@@ -134,7 +140,8 @@ def main():
     torch.manual_seed(args.seed)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    logger.info(f"Using device: {device} ({torch.cuda.get_device_name(0) if device == 'cuda' else 'CPU'})")
+    device_name = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
+    logger.info(f"Using device: {device} ({device_name})")
 
     out_dir = ROOT / args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -142,46 +149,37 @@ def main():
     # 1. Load train and validation splits
     train_split_csv = ROOT / "data/splits/train_reliable.csv"
     val_split_csv = ROOT / "data/splits/val_reliable.csv"
-    if not train_split_csv.exists():
-        logger.error(f"Missing {train_split_csv}. Please run scripts/prepare_splits.py first.")
+    if not train_split_csv.exists() or not val_split_csv.exists():
+        logger.error("Splits not found in data/splits/. Please ensure splits are generated.")
         sys.exit(1)
 
     train_df = pd.read_csv(train_split_csv)
     val_df = pd.read_csv(val_split_csv)
 
-    # Add resolved wav path
+    # Resolve wav paths and apply official tonal_target normalization
     train_df["wav"] = train_df["audio_path"].map(lambda p: str(ROOT / p))
     val_df["wav"] = val_df["audio_path"].map(lambda p: str(ROOT / p))
+    train_df["target"] = train_df["transcription"].map(tonal_target).str.strip()
+    val_df["target"] = val_df["transcription"].map(tonal_target).str.strip()
 
-    # Filter to only existing WAV files on disk
-    available_train = train_df[train_df["wav"].map(lambda p: Path(p).exists()) & (train_df["target"].str.strip() != "")]
-    available_val = val_df[val_df["wav"].map(lambda p: Path(p).exists()) & (val_df["target"].str.strip() != "")]
+    # Filter to existing WAV files on disk
+    available_train = train_df[train_df["wav"].map(lambda p: Path(p).exists()) & (train_df["target"] != "")]
+    available_val = val_df[val_df["wav"].map(lambda p: Path(p).exists()) & (val_df["target"] != "")]
 
-    logger.info(f"Available train utterances with audio: {len(available_train):,d} ({available_train['duration'].sum()/3600:.1f} h)")
-    logger.info(f"Available val utterances with audio:   {len(available_val):,d} ({available_val['duration'].sum()/3600:.1f} h)")
-
-    if len(available_train) == 0:
-        logger.error("No training audio files found on disk yet. Please allow audio download to complete.")
-        sys.exit(1)
-
-    # Filter by duration
     train_subset = available_train[available_train["duration"] <= args.max_duration].copy()
+    logger.info(f"Available train utterances: {len(train_subset):,d} ({train_subset['duration'].sum()/3600:.1f} h)")
+    logger.info(f"Available val utterances:   {len(available_val):,d} ({available_val['duration'].sum()/3600:.1f} h)")
 
-    # 2. Vocabulary & Tokenizer
-    vocab_path = ROOT / "configs/vocab/vocab.json"
-    with open(vocab_path, "r", encoding="utf-8") as f:
-        vocab = json.load(f)
-
-    # Format vocab for Wav2Vec2CTCTokenizer
-    # Tokens: characters, '|' for space, '[UNK]' and '[PAD]'
-    chars = sorted([c for c in vocab.keys() if c not in ["<pad>", "<s>", "</s>", "<unk>", "|"]])
-    ctc_vocab = {c: i for i, c in enumerate(chars)}
-    ctc_vocab["|"] = len(ctc_vocab)
-    ctc_vocab["[UNK]"] = len(ctc_vocab)
-    ctc_vocab["[PAD]"] = len(ctc_vocab)
+    # 2. Build Vocabulary & Tokenizer matching Fongbe phonology
+    chars = sorted(set("".join(train_subset["target"])) - {" "})
+    vocab = {c: i for i, c in enumerate(chars)}
+    vocab["|"] = len(vocab)
+    vocab["[UNK]"] = len(vocab)
+    vocab["[PAD]"] = len(vocab)
 
     vocab_file = out_dir / "vocab.json"
-    vocab_file.write_text(json.dumps(ctc_vocab, ensure_ascii=False, indent=2))
+    vocab_file.write_text(json.dumps(vocab, ensure_ascii=False, indent=2), encoding="utf-8")
+    logger.info(f"Vocab created with {len(vocab)} tokens (characters: {' '.join(chars)})")
 
     tokenizer = Wav2Vec2CTCTokenizer(
         str(vocab_file),
@@ -192,7 +190,7 @@ def main():
         eos_token=None,
     )
 
-    # 3. Model & Processor selection
+    # 3. Model & Feature Extractor
     is_w2v_bert = (args.model_type == "w2v-bert-2.0")
     if is_w2v_bert:
         base_name = "facebook/w2v-bert-2.0"
@@ -200,9 +198,16 @@ def main():
         processor = Wav2Vec2BertProcessor(feature_extractor=feature_extractor, tokenizer=tokenizer)
         model = Wav2Vec2BertForCTC.from_pretrained(
             base_name,
-            vocab_size=len(ctc_vocab),
-            pad_token_id=ctc_vocab["[PAD]"],
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            feat_proj_dropout=0.0,
+            mask_time_prob=0.0,
+            layerdrop=0.0,
             ctc_loss_reduction="mean",
+            ctc_zero_infinity=True,
+            add_adapter=True,
+            pad_token_id=tokenizer.pad_token_id,
+            vocab_size=len(tokenizer),
         )
     else:
         base_name = "facebook/mms-300m"
@@ -210,31 +215,45 @@ def main():
         processor = Wav2Vec2Processor(feature_extractor=feature_extractor, tokenizer=tokenizer)
         model = Wav2Vec2ForCTC.from_pretrained(
             base_name,
-            vocab_size=len(ctc_vocab),
-            pad_token_id=ctc_vocab["[PAD]"],
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+            feat_proj_dropout=0.0,
+            mask_time_prob=0.0,
+            layerdrop=0.0,
             ctc_loss_reduction="mean",
+            ctc_zero_infinity=True,
+            pad_token_id=tokenizer.pad_token_id,
+            vocab_size=len(tokenizer),
             ignore_mismatched_sizes=True,
         )
         model.freeze_feature_encoder()
 
     processor.save_pretrained(out_dir)
 
-    # Enable gradient checkpointing to comfortably fit in 6GB VRAM
+    # Enable gradient checkpointing for VRAM efficiency
     if hasattr(model, "gradient_checkpointing_enable"):
         model.gradient_checkpointing_enable()
         logger.info("Enabled gradient checkpointing for VRAM efficiency.")
 
     model.to(device)
+    param_count = sum(p.numel() for p in model.parameters()) / 1e6
+    logger.info(f"Model {base_name} loaded: {param_count:.1f} M parameters")
 
-    # 4. DataLoaders
-    train_set = AudioDataset(train_subset, with_labels=True)
-    collate = collate_factory(processor, is_w2v_bert=is_w2v_bert)
+    # 4. Optimizer: 8-bit AdamW for low VRAM footprint
+    if args.use_8bit_adam and HAS_BNB and device == "cuda":
+        logger.info("Using bitsandbytes 8-bit AdamW optimizer (VRAM optimization).")
+        optimizer = bnb.optim.AdamW8bit(model.parameters(), lr=args.lr, weight_decay=0.0)
+    else:
+        logger.info("Using standard PyTorch AdamW optimizer.")
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.0)
     scheduler = get_linear_schedule_with_warmup(optimizer, args.warmup_steps, args.max_steps)
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
 
     # 5. Training Loop
+    train_set = SpeechDataset(train_subset, feature_extractor, tokenizer, is_w2v_bert=is_w2v_bert, with_labels=True)
+    collate_fn = make_collate_fn(processor, is_w2v_bert=is_w2v_bert)
+
     logger.info(f"Starting training for {args.max_steps} steps (effective batch size: {args.batch_size * args.grad_accum})...")
     model.train()
     step, micro, running_loss, t0 = 0, 0, [], time.time()
@@ -243,8 +262,9 @@ def main():
         loader = DataLoader(
             train_set,
             batch_sampler=length_batches(train_subset["duration"].values, args.batch_size, shuffle=True),
-            collate_fn=collate,
+            collate_fn=collate_fn,
             num_workers=2,
+            pin_memory=(device == "cuda"),
         )
         for batch in loader:
             batch = {k: v.to(device) for k, v in batch.items()}
@@ -260,62 +280,81 @@ def main():
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(optimizer)
                 scaler.update()
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
                 step += 1
 
                 if step % 50 == 0 or step == args.max_steps:
                     avg_loss = np.mean(running_loss[-50:])
                     elapsed = time.time() - t0
-                    steps_per_sec = step / elapsed if elapsed > 0 else 0
-                    logger.info(f"Step {step:4d}/{args.max_steps} | CTC Loss: {avg_loss:.4f} | Speed: {steps_per_sec:.2f} step/s")
+                    speed = step / elapsed if elapsed > 0 else 0
+                    logger.info(f"Step {step:4d}/{args.max_steps} | CTC Loss: {avg_loss:.4f} | Speed: {speed:.2f} step/s | Elapsed: {elapsed/60:.1f} min")
 
                 if step >= args.max_steps:
                     break
 
-    # Save FP32 Model
-    model.save_pretrained(out_dir)
-    logger.info(f"Saved fine-tuned model checkpoint to {out_dir}")
+    # Save fine-tuned checkpoint
+    model_save_dir = out_dir / "model"
+    model.save_pretrained(model_save_dir)
+    processor.save_pretrained(model_save_dir)
+    logger.info(f"Saved fine-tuned FP16 checkpoint to {model_save_dir}")
 
-    # 6. Quantize model for Frugality Compliance (INT8)
-    logger.info("Applying dynamic INT8 quantization for CPU frugality compliance...")
+    # 6. Evaluate on held-out validation voices (on GPU for speed)
+    if len(available_val) > 0:
+        val_eval_df = available_val.sample(min(args.eval_limit, len(available_val)), random_state=args.seed).copy()
+        logger.info(f"Evaluating on {len(val_eval_df)} held-out validation utterances...")
+
+        model.eval()
+        val_set = SpeechDataset(val_eval_df, feature_extractor, tokenizer, is_w2v_bert=is_w2v_bert, with_labels=False)
+        batches = length_batches(val_eval_df["duration"].values, batch_size=8, shuffle=False)
+        preds = [""] * len(val_eval_df)
+
+        with torch.no_grad():
+            for idxs in batches:
+                batch = collate_fn([val_set[i] for i in idxs])
+                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
+                    if is_w2v_bert:
+                        logits = model(
+                            input_features=batch["input_features"].to(device),
+                            attention_mask=batch["attention_mask"].to(device),
+                        ).logits
+                    else:
+                        logits = model(
+                            input_values=batch["input_values"].to(device),
+                            attention_mask=batch["attention_mask"].to(device),
+                        ).logits
+                tokens = logits.argmax(-1).cpu()
+                decoded = processor.batch_decode(tokens, skip_special_tokens=True)
+                for i, text in zip(idxs, decoded):
+                    preds[i] = text
+
+        val_eval_df["prediction"] = preds
+        val_eval_df[["id", "transcription"]].to_csv(out_dir / "val_reference.csv", index=False)
+        val_eval_df[["id", "prediction"]].rename(columns={"prediction": "transcription"}).to_csv(out_dir / "val_prediction.csv", index=False)
+
+        pairs = list(zip(val_eval_df["transcription"].astype(str), preds))
+        metrics = measure(pairs)
+        logger.info(f"Validation Score:            {metrics.get('score', 0.0):.4f}")
+        logger.info(f"Validation TSER:             {metrics.get('TSER', 0.0):.4f}")
+        logger.info(f"Validation conditional TER:  {metrics.get('TER_conditional', 0.0):.4f}")
+        logger.info(f"Segmental SER without tones: {metrics.get('segmental_SER_without_tones', 0.0):.4f}")
+        logger.info(f"Matched syllable rate:       {metrics.get('matched_syllable_rate', 0.0):.4f}")
+
+        # Show 3 sample comparisons
+        for _, row in val_eval_df.head(3).iterrows():
+            logger.info(f"REF: {row['transcription']}")
+            logger.info(f"HYP: {row['prediction']}")
+            logger.info(f"SYL: {syllabify(row['prediction'])}\n")
+
+    # 7. Export dynamic INT8 quantized model for CPU Frugality
+    logger.info("Applying dynamic INT8 quantization for CPU Frugality (RTF & Disk size compliance)...")
     cpu_model = model.to("cpu").eval()
     quant_model = torch.quantization.quantize_dynamic(cpu_model, {torch.nn.Linear}, dtype=torch.qint8)
-    torch.save(quant_model.state_dict(), out_dir / "model_quant_int8.pt")
-    
-    # Audit disk size
-    weight_size_mb = (out_dir / "model_quant_int8.pt").stat().st_size / (1024 * 1024)
-    logger.info(f"Dynamic INT8 Weights Size: {weight_size_mb:.2f} MB (Limit: 1000 MB)")
+    quant_path = out_dir / "model_quant_int8.pt"
+    torch.save(quant_model.state_dict(), quant_path)
 
-    # 7. Validation Evaluation (if validation audio is available)
-    if len(available_val) > 0:
-        logger.info(f"Evaluating on {len(available_val)} held-out validation utterances...")
-        val_set = AudioDataset(available_val, with_labels=False)
-        val_loader = DataLoader(val_set, batch_size=8, collate_fn=collate, shuffle=False)
-        
-        preds = []
-        model.eval()
-        with torch.no_grad():
-            for batch in val_loader:
-                batch = {k: v.to(device) for k, v in batch.items()}
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
-                    logits = model(**batch).logits
-                token_ids = logits.argmax(-1).cpu()
-                decoded = processor.batch_decode(token_ids, skip_special_tokens=True)
-                preds.extend(decoded)
-
-        # Build validation evaluation CSVs for official score.py
-        val_eval_df = available_val.copy()
-        val_eval_df["prediction"] = preds
-        ref_csv = out_dir / "val_reference.csv"
-        pred_csv = out_dir / "val_predictions.csv"
-        
-        val_eval_df[["id", "transcription"]].to_csv(ref_csv, index=False)
-        val_eval_df[["id", "prediction"]].rename(columns={"prediction": "transcription"}).to_csv(pred_csv, index=False)
-        
-        metrics = score(ref_csv, pred_csv)
-        logger.info(f"🏆 Validation TSER (Syllable WER): {metrics.get('TSER', 0.0):.4f}")
-        logger.info(f"   Tone Error Rate (TER):         {metrics.get('TER', 0.0):.4f}")
+    weight_size_mb = quant_path.stat().st_size / (1024 * 1024)
+    logger.info(f"INT8 Quantized Model Size: {weight_size_mb:.2f} MB (Frugality Limit: 1000 MB)")
 
 
 if __name__ == "__main__":

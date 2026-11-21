@@ -45,3 +45,4 @@ wandb/
 runs/
 .pytest_cache/
 .ipynb_checkpoints/
+.*.tar.done
