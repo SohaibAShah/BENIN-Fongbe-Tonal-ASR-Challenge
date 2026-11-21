@@ -218,6 +218,12 @@ def main():
         model.freeze_feature_encoder()
 
     processor.save_pretrained(out_dir)
+
+    # Enable gradient checkpointing to comfortably fit in 6GB VRAM
+    if hasattr(model, "gradient_checkpointing_enable"):
+        model.gradient_checkpointing_enable()
+        logger.info("Enabled gradient checkpointing for VRAM efficiency.")
+
     model.to(device)
 
     # 4. DataLoaders
