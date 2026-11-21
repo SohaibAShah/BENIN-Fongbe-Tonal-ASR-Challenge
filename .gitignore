@@ -13,12 +13,16 @@ ENV/
 
 # Data and audio files (heavy, CC-BY-SA, local only)
 data/
+*.csv
+*.tsv
 *.wav
 *.mp3
 *.flac
 *.ogg
 *.zip
+*.tar
 *.tar.gz
+*.Zone.Identifier
 
 # Model weights and artifacts
 models/

@@ -17,6 +17,9 @@ import math
 import sys
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
 from src.metrics import compute_weighted_syllable_wer, levenshtein_distance
 from src.syllabify import syllabify
 from src.tokenizer import build_fongbe_vocab

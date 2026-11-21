@@ -48,28 +48,38 @@ def download_with_token(token: str, dest_dir: Path, files: list[str] | None = No
 
     # Query file listing or use standard competition names
     target_files = files or [
-        "Train.csv",
+        "Train_reliable.csv",
+        "Train_uncertain.csv",
+        "Train_religious.csv",
         "Test.csv",
         "SampleSubmission.csv",
-        "train_audio.zip",
-        "test_audio.zip",
-        "syllabify.py",
-        "measure_frugality.py",
+        "audio_train_reliable_000.tar",
+        "audio_test_000.tar",
+        "audio_test_001.tar",
+        "SHA256SUMS",
     ]
 
     downloaded = 0
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/144.0.0.0 Safari/537.36",
+        "auth_token": token,
+    }
+
     for filename in target_files:
         target_path = dest_dir / filename
-        file_url = API_BASE + filename
-        payload = {"auth_token": token}
+        if target_path.exists() and target_path.stat().st_size > 0:
+            logger.info(f"File {filename} already exists ({target_path.stat().st_size / (1024*1024):.2f} MB), skipping.")
+            downloaded += 1
+            continue
 
-        logger.info(f"Downloading {filename}...")
+        file_url = API_BASE + filename
+        logger.info(f"Downloading {filename} from {file_url}...")
         try:
-            with requests.post(file_url, data=payload, stream=True, timeout=60) as resp:
+            with requests.get(file_url, headers=headers, stream=True, timeout=120) as resp:
                 if resp.status_code == 200:
                     total_bytes = 0
                     with open(target_path, "wb") as f:
-                        for chunk in resp.iter_content(chunk_size=1024 * 64):
+                        for chunk in resp.iter_content(chunk_size=1024 * 1024):
                             if chunk:
                                 f.write(chunk)
                                 total_bytes += len(chunk)
@@ -77,7 +87,7 @@ def download_with_token(token: str, dest_dir: Path, files: list[str] | None = No
                     downloaded += 1
                 else:
                     logger.warning(
-                        f"Skipped {filename} (HTTP {resp.status_code}). Might differ in exact name on release."
+                        f"Skipped {filename} (HTTP {resp.status_code})."
                     )
         except Exception as e:
             logger.error(f"Error downloading {filename}: {e}")
