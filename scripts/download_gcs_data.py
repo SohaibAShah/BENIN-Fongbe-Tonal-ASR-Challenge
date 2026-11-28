@@ -60,6 +60,18 @@ ARCHIVES_BY_TIER = {
         "audio_train_religious_001.tar",
         "audio_train_religious_002.tar",
     ],
+    "uncertain_p1": [
+        "audio_train_uncertain_000.tar",
+        "audio_train_uncertain_001.tar",
+    ],
+    "uncertain_p1_part2": [
+        "audio_train_uncertain_002.tar",
+        "audio_train_uncertain_003.tar",
+    ],
+    "uncertain_p1_part3": [
+        "audio_train_uncertain_004.tar",
+        "audio_train_uncertain_005.tar",
+    ],
     "all": [
         "audio_test_000.tar",
         "audio_test_001.tar",

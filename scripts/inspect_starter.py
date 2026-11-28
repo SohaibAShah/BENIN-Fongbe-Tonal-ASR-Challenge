@@ -6,9 +6,8 @@ with open(nb_path, encoding="utf-8") as f:
     nb = json.load(f)
 
 for i, cell in enumerate(nb["cells"]):
-    if cell["cell_type"] == "code":
+    if i >= 15:
         src = "".join(cell["source"])
-        if any(k in src for k in ["BASE_MODEL", "AdamW", "Adafactor", "batch_size", "freeze", "DataLoader"]):
-            print(f"=== Cell {i} ===")
-            print(src)
-            print("=" * 40)
+        print(f"=== Cell {i} ({cell.get('cell_type')}) ===")
+        print(src)
+        print("=" * 40)

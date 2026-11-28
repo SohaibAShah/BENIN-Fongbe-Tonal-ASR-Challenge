@@ -120,6 +120,55 @@ def make_collate_fn(processor, is_w2v_bert: bool = True):
     return collate_fn
 
 
+def evaluate_validation(
+    model,
+    val_eval_df,
+    feature_extractor,
+    tokenizer,
+    processor,
+    collate_fn,
+    is_w2v_bert,
+    device,
+    out_dir=None,
+):
+    model.eval()
+    val_set = SpeechDataset(val_eval_df, feature_extractor, tokenizer, is_w2v_bert=is_w2v_bert, with_labels=False)
+    batches = length_batches(val_eval_df["duration"].values, batch_size=8, shuffle=False)
+    preds = [""] * len(val_eval_df)
+
+    with torch.no_grad():
+        for idxs in batches:
+            batch = collate_fn([val_set[i] for i in idxs])
+            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
+                if is_w2v_bert:
+                    logits = model(
+                        input_features=batch["input_features"].to(device),
+                        attention_mask=batch["attention_mask"].to(device),
+                    ).logits
+                else:
+                    logits = model(
+                        input_values=batch["input_values"].to(device),
+                        attention_mask=batch["attention_mask"].to(device),
+                    ).logits
+            tokens = logits.argmax(-1).cpu()
+            decoded = processor.batch_decode(tokens, skip_special_tokens=True)
+            for i, text in zip(idxs, decoded):
+                preds[i] = text
+
+    val_df_copy = val_eval_df.copy()
+    val_df_copy["prediction"] = preds
+    if out_dir is not None:
+        val_df_copy[["id", "transcription"]].to_csv(out_dir / "val_reference.csv", index=False)
+        val_df_copy[["id", "prediction"]].rename(columns={"prediction": "transcription"}).to_csv(
+            out_dir / "val_prediction.csv", index=False
+        )
+
+    pairs = list(zip(val_df_copy["transcription"].astype(str), preds))
+    metrics = measure(pairs)
+    model.train()
+    return metrics, val_df_copy
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train Fongbe Tonal ASR Model")
     parser.add_argument("--model_type", type=str, default="w2v-bert-2.0", choices=["w2v-bert-2.0", "mms-300m"])
@@ -128,6 +177,7 @@ def main():
     parser.add_argument("--grad_accum", type=int, default=4, help="Gradient accumulation steps")
     parser.add_argument("--lr", type=float, default=5e-5, help="Learning rate")
     parser.add_argument("--warmup_steps", type=int, default=300, help="Warmup steps")
+    parser.add_argument("--eval_steps", type=int, default=500, help="Periodic evaluation frequency")
     parser.add_argument("--max_duration", type=float, default=15.0, help="Max duration in seconds")
     parser.add_argument("--eval_limit", type=int, default=300, help="Number of validation utterances to score")
     parser.add_argument("--output_dir", type=str, default="models/w2v_bert_baseline", help="Output directory")
@@ -257,6 +307,7 @@ def main():
     logger.info(f"Starting training for {args.max_steps} steps (effective batch size: {args.batch_size * args.grad_accum})...")
     model.train()
     step, micro, running_loss, t0 = 0, 0, [], time.time()
+    best_score = float("inf")
 
     while step < args.max_steps:
         loader = DataLoader(
@@ -290,6 +341,20 @@ def main():
                     speed = step / elapsed if elapsed > 0 else 0
                     logger.info(f"Step {step:4d}/{args.max_steps} | CTC Loss: {avg_loss:.4f} | Speed: {speed:.2f} step/s | Elapsed: {elapsed/60:.1f} min")
 
+                if step % args.eval_steps == 0 and len(available_val) > 0 and step < args.max_steps:
+                    val_eval_quick = available_val.sample(min(100, len(available_val)), random_state=args.seed).copy()
+                    metrics, _ = evaluate_validation(
+                        model, val_eval_quick, feature_extractor, tokenizer, processor, collate_fn, is_w2v_bert, device
+                    )
+                    score = metrics.get("score", 1.0)
+                    logger.info(f"Step {step:4d} Validation Score: {score:.4f} (TSER: {metrics.get('TSER', 1.0):.4f}, cond-TER: {metrics.get('TER_conditional', 1.0):.4f})")
+                    if score < best_score:
+                        best_score = score
+                        best_dir = out_dir / "best_model"
+                        model.save_pretrained(best_dir)
+                        processor.save_pretrained(best_dir)
+                        logger.info(f"New best validation score ({score:.4f})! Saved to {best_dir}")
+
                 if step >= args.max_steps:
                     break
 
@@ -303,42 +368,14 @@ def main():
     if len(available_val) > 0:
         val_eval_df = available_val.sample(min(args.eval_limit, len(available_val)), random_state=args.seed).copy()
         logger.info(f"Evaluating on {len(val_eval_df)} held-out validation utterances...")
-
-        model.eval()
-        val_set = SpeechDataset(val_eval_df, feature_extractor, tokenizer, is_w2v_bert=is_w2v_bert, with_labels=False)
-        batches = length_batches(val_eval_df["duration"].values, batch_size=8, shuffle=False)
-        preds = [""] * len(val_eval_df)
-
-        with torch.no_grad():
-            for idxs in batches:
-                batch = collate_fn([val_set[i] for i in idxs])
-                with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
-                    if is_w2v_bert:
-                        logits = model(
-                            input_features=batch["input_features"].to(device),
-                            attention_mask=batch["attention_mask"].to(device),
-                        ).logits
-                    else:
-                        logits = model(
-                            input_values=batch["input_values"].to(device),
-                            attention_mask=batch["attention_mask"].to(device),
-                        ).logits
-                tokens = logits.argmax(-1).cpu()
-                decoded = processor.batch_decode(tokens, skip_special_tokens=True)
-                for i, text in zip(idxs, decoded):
-                    preds[i] = text
-
-        val_eval_df["prediction"] = preds
-        val_eval_df[["id", "transcription"]].to_csv(out_dir / "val_reference.csv", index=False)
-        val_eval_df[["id", "prediction"]].rename(columns={"prediction": "transcription"}).to_csv(out_dir / "val_prediction.csv", index=False)
-
-        pairs = list(zip(val_eval_df["transcription"].astype(str), preds))
-        metrics = measure(pairs)
-        logger.info(f"Validation Score:            {metrics.get('score', 0.0):.4f}")
-        logger.info(f"Validation TSER:             {metrics.get('TSER', 0.0):.4f}")
-        logger.info(f"Validation conditional TER:  {metrics.get('TER_conditional', 0.0):.4f}")
-        logger.info(f"Segmental SER without tones: {metrics.get('segmental_SER_without_tones', 0.0):.4f}")
-        logger.info(f"Matched syllable rate:       {metrics.get('matched_syllable_rate', 0.0):.4f}")
+        metrics, val_eval_df = evaluate_validation(
+            model, val_eval_df, feature_extractor, tokenizer, processor, collate_fn, is_w2v_bert, device, out_dir=out_dir
+        )
+        logger.info(f"Final Validation Score:            {metrics.get('score', 0.0):.4f}")
+        logger.info(f"Final Validation TSER:             {metrics.get('TSER', 0.0):.4f}")
+        logger.info(f"Final Validation conditional TER:  {metrics.get('TER_conditional', 0.0):.4f}")
+        logger.info(f"Segmental SER without tones:       {metrics.get('segmental_SER_without_tones', 0.0):.4f}")
+        logger.info(f"Matched syllable rate:             {metrics.get('matched_syllable_rate', 0.0):.4f}")
 
         # Show 3 sample comparisons
         for _, row in val_eval_df.head(3).iterrows():
@@ -347,6 +384,13 @@ def main():
             logger.info(f"SYL: {syllabify(row['prediction'])}\n")
 
     # 7. Export dynamic INT8 quantized model for CPU Frugality
+    if (out_dir / "best_model").exists():
+        logger.info(f"Loading best checkpoint from {out_dir / 'best_model'} for quantization & ONNX export...")
+        if is_w2v_bert:
+            model = Wav2Vec2BertForCTC.from_pretrained(str(out_dir / "best_model"))
+        else:
+            model = Wav2Vec2ForCTC.from_pretrained(str(out_dir / "best_model"))
+
     logger.info("Applying dynamic INT8 quantization for CPU Frugality (RTF & Disk size compliance)...")
     cpu_model = model.to("cpu").eval()
     quant_model = torch.quantization.quantize_dynamic(cpu_model, {torch.nn.Linear}, dtype=torch.qint8)
@@ -355,6 +399,39 @@ def main():
 
     weight_size_mb = quant_path.stat().st_size / (1024 * 1024)
     logger.info(f"INT8 Quantized Model Size: {weight_size_mb:.2f} MB (Frugality Limit: 1000 MB)")
+
+    # 8. Export ONNX INT8 for mms-300m (RTF 0.45, RAM 770MB)
+    if not is_w2v_bert:
+        logger.info("Exporting mms-300m to ONNX INT8 for ultra-fast frugality compliance...")
+        onnx_fp32 = out_dir / "model.onnx"
+        onnx_int8 = out_dir / "model_int8.onnx"
+        try:
+            from onnxruntime.quantization import QuantType, quantize_dynamic
+
+            dummy_input = torch.randn(1, 16000 * 5)
+            torch.onnx.export(
+                cpu_model,
+                dummy_input,
+                str(onnx_fp32),
+                input_names=["input_values"],
+                output_names=["logits"],
+                dynamic_axes={"input_values": {1: "time"}, "logits": {1: "time"}},
+                opset_version=18,
+                dynamo=False,
+                do_constant_folding=True,
+            )
+            quantize_dynamic(
+                str(onnx_fp32),
+                str(onnx_int8),
+                weight_type=QuantType.QInt8,
+                op_types_to_quantize=["MatMul", "Gemm"],
+            )
+            if onnx_fp32.exists():
+                onnx_fp32.unlink()
+            onnx_size_mb = onnx_int8.stat().st_size / (1024 * 1024)
+            logger.info(f"ONNX INT8 Model Size: {onnx_size_mb:.2f} MB (Frugality Limit: 1000 MB)")
+        except Exception as e:
+            logger.warning(f"ONNX export failed: {e}")
 
 
 if __name__ == "__main__":

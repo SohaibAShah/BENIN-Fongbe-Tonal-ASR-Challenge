@@ -1,0 +1,15 @@
+{
+  "platform": "zindi",
+  "competition_url": "https://zindi.world/competitions/frugal-tonal-asr-challenge-for-fongbe",
+  "rank": 108,
+  "total_participants": null,
+  "best_public_score": 0.095197475,
+  "metric": "Public score as shown on Zindi (lower is better); weighted WER on tone-marked syllables",
+  "submissions_used": 9,
+  "submissions_limit": 100,
+  "daily_used": null,
+  "daily_limit": null,
+  "deadline": "2026-12-13T22:00:00Z",
+  "updated_at": "2026-11-28T04:04:29Z",
+  "source": "Zindi submissions page (user screenshot, 2026-11-28: new submission 289C3Vfc 0.095808295, best unchanged); count is 8 + 1; rank last seen on 2026-11-27 leaderboard screenshot; deadline and URL from README.md"
+}
