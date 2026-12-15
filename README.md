@@ -6,7 +6,9 @@
 [![Frugality](https://img.shields.io/badge/Frugality-623.7MB%20%7C%20RTF%200.737%20%7C%201.00GB%20RAM-F59E0B?style=for-the-badge)](#frugality-benchmark-results)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](#quick-start)
 
-A **frugal, 100% offline, single-core CPU** Automatic Speech Recognition (ASR) system for **Fongbe (*Fɔ̀ngbè*)**, a tonal Niger-Congo language spoken by ~2.3 million people in Benin. Built for the [Zindi BENIN Fongbe Tonal ASR Challenge](https://zindi.world/competitions/frugal-tonal-asr-challenge-for-fongbe) ($5,000 USD prize pool organized by MTDI Benin, ASIN, IIDiA, and *J'aime Ma Langue* / Gates Foundation).
+A **frugal, 100% offline, single-core CPU** Automatic Speech Recognition (ASR) system for **Fongbe (*Fɔ̀ngbè*)**, a tonal Niger-Congo language spoken by ~2.3 million people in Benin. Built for the **[BENIN Fongbe Tonal ASR Challenge](https://zindi.world/competitions/frugal-tonal-asr-challenge-for-fongbe)** ($5,000 USD prize pool organized by MTDI Benin, ASIN, IIDiA, and *J'aime Ma Langue* / Gates Foundation).
+
+> **Competition Links:** [Challenge Overview](https://zindi.world/competitions/frugal-tonal-asr-challenge-for-fongbe) · [Leaderboard](https://zindi.world/competitions/frugal-tonal-asr-challenge-for-fongbe/leaderboard) · [Dataset & Rules](https://zindi.world/competitions/frugal-tonal-asr-challenge-for-fongbe/data)
 
 ---
 
@@ -95,7 +97,7 @@ Standard dynamic INT8 quantization of `facebook/w2v-bert-2.0` initially failed b
 ## Repository Structure
 
 ```text
-Zindi_BENIN/
+BENIN-Fongbe-Tonal-ASR-Challenge/
 ├── src/
 │   ├── dataset.py               # PyTorch audio dataset & manifest loader
 │   ├── fbank.py                 # Pure-NumPy 80-bin mel filterbank (PyTorch-free)
