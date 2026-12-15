@@ -58,8 +58,20 @@ def load_audio(path: str | Path) -> np.ndarray:
     return audio
 
 
+def augment_audio(audio: np.ndarray) -> np.ndarray:
+    """Random gain (+-6 dB, p=0.7) and white noise at 18-35 dB SNR (p=0.4). Seeded by the DataLoader worker."""
+    if torch.rand(()).item() < 0.7:
+        audio = audio * 10.0 ** ((torch.rand(()).item() * 12.0 - 6.0) / 20.0)
+    if torch.rand(()).item() < 0.4:
+        rms = float(np.sqrt(np.mean(audio**2) + 1e-8))
+        noise_rms = rms / 10.0 ** ((18.0 + torch.rand(()).item() * 17.0) / 20.0)
+        audio = audio + noise_rms * torch.randn(len(audio)).numpy()
+    return np.clip(audio, -1.0, 1.0).astype(np.float32)
+
+
 class FongbeSpeechDataset(Dataset):
-    def __init__(self, df: pd.DataFrame, root_dir: Path, feature_extractor, tokenizer, is_train: bool = True):
+    def __init__(self, df: pd.DataFrame, root_dir: Path, feature_extractor, tokenizer, is_train: bool = True, augment: bool = False):
+        self.augment = augment
         self.root_dir = root_dir
         self.feature_extractor = feature_extractor
         self.tokenizer = tokenizer
@@ -76,6 +88,8 @@ class FongbeSpeechDataset(Dataset):
     def __getitem__(self, idx: int):
         audio_path = self.root_dir / self.paths[idx]
         audio = load_audio(audio_path)
+        if self.augment:
+            audio = augment_audio(audio)
         features = self.feature_extractor(audio, sampling_rate=16000).input_features[0]
         item = {"input_features": features, "id": self.ids[idx]}
         if self.targets is not None:
@@ -136,9 +150,12 @@ def evaluate(model, val_loader, tokenizer, val_df, device):
             attention_mask = batch["attention_mask"].to(device)
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=str(device).startswith("cuda")):
                 logits = model(input_features=input_features, attention_mask=attention_mask).logits
+            # batches are padded: decode only each clip's own output frames
+            base = getattr(model, "module", model)
+            out_lens = base._get_feat_extract_output_lengths(attention_mask.sum(-1)).tolist()
             pred_indices = logits.argmax(-1).cpu().numpy()
-            for p_idx in pred_indices:
-                predictions.append(ctc_decode(p_idx))
+            for p_idx, n_frames in zip(pred_indices, out_lens):
+                predictions.append(ctc_decode(p_idx[: int(n_frames)]))
 
     references = val_df["transcription"].tolist()
     # score.py works on PLAIN tone-marked text: its normaliser strips digits, so syllabified text
@@ -147,14 +164,33 @@ def evaluate(model, val_loader, tokenizer, val_df, device):
     # Leaderboard proxy: WER over syllabify() tokens (tone digits kept), as Zindi computes it.
     from rapidfuzz.distance import Levenshtein
     errs = refs_n = 0
+    w_err = w_sum = 0.0
     for r, h in zip(references, predictions):
         rt, ht = syllabify(r).split(), syllabify(h).split()
-        errs += Levenshtein.distance(rt, ht)
+        d = Levenshtein.distance(rt, ht)
+        errs += d
         refs_n += len(rt)
+        if rt:  # per-utterance WER weighted by sqrt(reference syllables)
+            w_err += math.sqrt(len(rt)) * d / len(rt)
+            w_sum += math.sqrt(len(rt))
     metrics["syllable_WER"] = errs / max(1, refs_n)
+    metrics["weighted_syllable_WER"] = w_err / max(1e-8, w_sum)
     model.train()
     return metrics
 
+
+
+def inter_ctc_loss(heads, layers, hidden_states, attention_mask, labels, blank):
+    """Auxiliary CTC on intermediate encoder layers (before the adapter, so one frame per input feature)."""
+    label_mask = labels >= 0
+    targets, target_lens = labels[label_mask], label_mask.sum(-1)
+    input_lens = attention_mask.sum(-1)
+    total = 0.0
+    for head, i in zip(heads, layers):
+        lp = torch.log_softmax(head(hidden_states[i]).float(), dim=-1).transpose(0, 1)
+        total = total + torch.nn.functional.ctc_loss(lp, targets, input_lens, target_lens, blank=blank,
+                                                     reduction="mean", zero_infinity=True)
+    return total / len(layers)
 
 
 def atomic_swap(tmp: Path, dst: Path):
@@ -194,6 +230,16 @@ def main():
     parser.add_argument("--n_unc_val", type=int, default=150)
     parser.add_argument("--freeze_layers", type=int, default=0, help="Freeze feature projection + the bottom N encoder layers (CPU-friendly)")
     parser.add_argument("--no_grad_ckpt", action="store_true", help="Disable gradient checkpointing (faster on CPU)")
+    # regularisation and sampling: the defaults reproduce the v4 recipe
+    parser.add_argument("--dropout", type=float, default=0.0, help="attention, hidden and feature-projection dropout")
+    parser.add_argument("--layerdrop", type=float, default=0.0)
+    parser.add_argument("--mask_feature_prob", type=float, default=0.0, help="SpecAugment frequency masking")
+    parser.add_argument("--augment", action="store_true", help="random gain and noise on training audio")
+    parser.add_argument("--religious_weight", type=float, default=1.0, help="sampling weight of Train_religious (>1 repeats)")
+    parser.add_argument("--inter_ctc_weight", type=float, default=0.0)
+    parser.add_argument("--inter_ctc_layers", default="8,16")
+    parser.add_argument("--rel_val_books", default="", help="Religious books held out for validation, e.g. 'JOS'. "
+                        "Only meaningful if the --init_from model was not trained on them")
     args = parser.parse_args()
 
     # Distributed setup (torchrun). Falls back to single process when WORLD_SIZE is unset.
@@ -238,12 +284,21 @@ def main():
     val_df_full = df[df["recommended_validation"] == 1].copy()
     val_df_fast = val_df_full.sample(min(args.n_val_fast, len(val_df_full)), random_state=args.seed).copy()
 
+    val_df_rel = None
     if args.religious_csv and Path(args.religious_csv).exists():
         rel_df = pd.read_csv(args.religious_csv)
         rel_df["audio_path"] = rel_df["audio_path"].map(fix_path)
         rel_df["target"] = rel_df["transcription"].map(tonal_target).str.strip()
         rel_df["wav_exists"] = rel_df["audio_path"].map(lambda p: (root_dir / p).exists())
-        rel_valid = rel_df[rel_df["wav_exists"] & (rel_df["target"] != "") & (rel_df["duration"] <= args.max_seconds)].copy()
+        rel_all = rel_df[rel_df["wav_exists"] & (rel_df["target"] != "")]
+        books = {b.strip() for b in args.rel_val_books.split(",") if b.strip()}
+        if books - set(rel_all["book"]):
+            raise ValueError(f"unknown books {sorted(books - set(rel_all['book']))}; available: {sorted(set(rel_all['book']))}")
+        if books:
+            held = rel_all[rel_all["book"].isin(books)]
+            val_df_rel = held.sample(min(args.n_val_fast, len(held)), random_state=args.seed).copy()
+        rel_valid = rel_all[~rel_all["book"].isin(books) & (rel_all["duration"] <= args.max_seconds)].copy()
+        rel_valid["weight"] = args.religious_weight
         logger.info(f"Adding Religious training samples: {len(rel_valid):,} ({rel_valid['duration'].sum()/3600:.1f} hours)")
         train_df = pd.concat([train_df, rel_valid], ignore_index=True)
 
@@ -254,6 +309,17 @@ def main():
         unc_df["wav_exists"] = unc_df["audio_path"].map(lambda p: (root_dir / p).exists())
         unc_valid = unc_df[unc_df["wav_exists"] & (unc_df["target"] != "") & (unc_df["duration"] <= args.max_seconds)].copy()
         logger.info(f"Adding Uncertain training samples: {len(unc_valid):,} ({unc_valid['duration'].sum()/3600:.1f} hours)")
+        # Long clips used for validation / decoder tuning stay out of training even if --max_seconds is raised.
+        # Same two samples as --unc_val_csv below and tune_decoder_tonal.build_sets (needs all audio present).
+        if args.unc_val_csv:
+            h = pd.read_csv(args.unc_val_csv)
+            h = h[(h["duration"] > 15) & (h["duration"] <= 25) & (h["transcription"].map(tonal_target).str.strip() != "")]
+            h = h[h["audio_path"].map(fix_path).map(lambda p: (root_dir / p).exists())]
+            held_ids = set(h.sample(min(args.n_unc_val, len(h)), random_state=0)["id"])
+            held_ids |= set(h.sample(min(300, len(h)), random_state=7)["id"])
+            before = len(unc_valid)
+            unc_valid = unc_valid[~unc_valid["id"].isin(held_ids)]
+            logger.info(f"Kept {before - len(unc_valid)} held-out uncertain clips out of training")
         train_df = pd.concat([train_df, unc_valid], ignore_index=True)
 
     if "weight" not in train_df.columns:
@@ -268,7 +334,7 @@ def main():
         v = pd.read_csv(args.unc_val_csv)
         v["audio_path"] = v["audio_path"].map(fix_path)
         v["target"] = v["transcription"].map(tonal_target).str.strip()
-        v = v[(v["duration"] > args.max_seconds) & (v["duration"] <= 25) & (v["target"] != "")]
+        v = v[(v["duration"] > 15) & (v["duration"] <= 25) & (v["target"] != "")]
         v = v[v["audio_path"].map(lambda p: (root_dir / p).exists())]
         val_df_unc = v.sample(min(args.n_unc_val, len(v)), random_state=0).copy()
         logger.info(f"Uncertain fast-val samples: {len(val_df_unc):,}")
@@ -306,11 +372,14 @@ def main():
         logger.info(f"Initializing model weights from checkpoint: {args.init_from}")
         model = Wav2Vec2BertForCTC.from_pretrained(
             args.init_from,
-            attention_dropout=0.0,
-            hidden_dropout=0.0,
-            feat_proj_dropout=0.0,
+            attention_dropout=args.dropout,
+            hidden_dropout=args.dropout,
+            feat_proj_dropout=args.dropout,
+            apply_spec_augment=args.mask_time_prob > 0 or args.mask_feature_prob > 0,
             mask_time_prob=args.mask_time_prob,
-            layerdrop=0.0,
+            mask_feature_prob=args.mask_feature_prob,
+            mask_feature_length=10,
+            layerdrop=args.layerdrop,
             ctc_loss_reduction="mean",
             ctc_zero_infinity=True,
             pad_token_id=tokenizer.pad_token_id,
@@ -319,11 +388,14 @@ def main():
         logger.info(f"Instantiating {BASE_MODEL} with CTC Adapter...")
         model = Wav2Vec2BertForCTC.from_pretrained(
             BASE_MODEL,
-            attention_dropout=0.0,
-            hidden_dropout=0.0,
-            feat_proj_dropout=0.0,
-            mask_time_prob=0.0,
-            layerdrop=0.0,
+            attention_dropout=args.dropout,
+            hidden_dropout=args.dropout,
+            feat_proj_dropout=args.dropout,
+            apply_spec_augment=args.mask_time_prob > 0 or args.mask_feature_prob > 0,
+            mask_time_prob=args.mask_time_prob,
+            mask_feature_prob=args.mask_feature_prob,
+            mask_feature_length=10,
+            layerdrop=args.layerdrop,
             ctc_loss_reduction="mean",
             ctc_zero_infinity=True,
             add_adapter=True,
@@ -340,6 +412,12 @@ def main():
                 p_.requires_grad = False
         if getattr(model.wav2vec2_bert, "masked_spec_embed", None) is not None:
             model.wav2vec2_bert.masked_spec_embed.requires_grad = False
+    inter_layers, aux_heads = [], None
+    if args.inter_ctc_weight > 0:  # training only: best_model/ stays a plain Wav2Vec2BertForCTC
+        if ddp:
+            raise ValueError("--inter_ctc_weight is not supported with DDP")
+        inter_layers = [int(x) for x in args.inter_ctc_layers.split(",")]
+        aux_heads = nn.ModuleList(nn.Linear(model.config.hidden_size, model.config.vocab_size) for _ in inter_layers)
     n_train = sum(p_.numel() for p_ in model.parameters() if p_.requires_grad)
     logger.info(f"Trainable params: {n_train/1e6:.1f}M (freeze_layers={args.freeze_layers})")
     model = model.to(device)
@@ -349,11 +427,16 @@ def main():
         model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
 
     # 4. Datasets and Loaders
-    train_dataset = FongbeSpeechDataset(train_df, root_dir, feature_extractor, tokenizer, is_train=True)
+    train_dataset = FongbeSpeechDataset(train_df, root_dir, feature_extractor, tokenizer, is_train=True, augment=args.augment)
     val_dataset_fast = FongbeSpeechDataset(val_df_fast, root_dir, feature_extractor, tokenizer, is_train=False)
     val_loader_unc = None
     if val_df_unc is not None:
         val_loader_unc = DataLoader(FongbeSpeechDataset(val_df_unc, root_dir, feature_extractor, tokenizer, is_train=False),
+                                    batch_size=1, shuffle=False, collate_fn=CollateFn(processor), num_workers=args.num_workers)
+    val_loader_rel = None
+    if val_df_rel is not None:
+        logger.info(f"Religious fast-val samples: {len(val_df_rel):,} (books {args.rel_val_books})")
+        val_loader_rel = DataLoader(FongbeSpeechDataset(val_df_rel, root_dir, feature_extractor, tokenizer, is_train=False),
                                     batch_size=1, shuffle=False, collate_fn=CollateFn(processor), num_workers=args.num_workers)
     val_dataset_full = FongbeSpeechDataset(val_df_full, root_dir, feature_extractor, tokenizer, is_train=False)
 
@@ -375,6 +458,9 @@ def main():
 
     # 5. Optimizer (AdamW 8-bit for VRAM efficiency)
     trainable = [p_ for p_ in model.parameters() if p_.requires_grad]
+    if aux_heads is not None:
+        aux_heads.to(device)
+        trainable += list(aux_heads.parameters())
     try:
         if not amp_on:
             raise RuntimeError("8-bit AdamW is GPU-only")
@@ -409,6 +495,8 @@ def main():
         from safetensors.torch import load_file
         raw_model.load_state_dict(load_file(str(resume_src / "model.safetensors"), device="cpu"), strict=False)
         st = torch.load(resume_src / "trainer_state.pt", map_location="cpu", weights_only=False)
+        if aux_heads is not None:
+            aux_heads.load_state_dict(st["aux_heads"])  # a state saved without InterCTC cannot be resumed with it
         optimizer.load_state_dict(st["optimizer"])
         scheduler.load_state_dict(st["scheduler"])
         scaler.load_state_dict(st["scaler"])
@@ -429,7 +517,8 @@ def main():
         raw_model.save_pretrained(tmp)
         torch.save(
             {"optimizer": optimizer.state_dict(), "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
-             "step": step, "best_val_score": best_val_score},
+             "step": step, "best_val_score": best_val_score,
+             "aux_heads": None if aux_heads is None else aux_heads.state_dict()},
             tmp / "trainer_state.pt",
         )
         atomic_swap(tmp, dst)  # a disconnect mid-write (e.g. Colab -> Google Drive) never corrupts the last good state
@@ -443,13 +532,48 @@ def main():
             hit = bool(flag.item())
         return hit
 
+    def validate_and_keep_best():
+        """Select on the sqrt(N)-weighted syllable WER, averaged over the validation domains."""
+        nonlocal best_val_score
+        domains = [("Reliable", val_loader_fast, val_df_fast), ("Uncertain", val_loader_unc, val_df_unc),
+                   ("Religious", val_loader_rel, val_df_rel)]
+        res = {}
+        for name, loader, frame in domains:
+            if loader is None:
+                continue
+            m = evaluate(raw_model, loader, tokenizer, frame, device)
+            res[name] = m["weighted_syllable_WER"]
+            logger.info(f"🔥 Step {step} {name}-val | Score: {m['score']:.4f} | syllable-WER: {m['syllable_WER']:.4f} | "
+                        f"weighted-syllable-WER: {m['weighted_syllable_WER']:.4f} | cond-TER: {m['TER_conditional']:.4f}")
+        if "Religious" in res:  # test mix: about 68% general, 32% religious
+            general = [v for k, v in res.items() if k != "Religious"]
+            score = 0.68 * float(np.mean(general)) + 0.32 * res["Religious"]
+        else:
+            score = float(np.mean(list(res.values())))
+        logger.info(f"🔥 Step {step} Combined selection score: {score:.4f}")
+        if score < best_val_score:
+            best_val_score = score
+            best_dir = output_dir / "best_model"
+            tmp_best = output_dir / "best_model.tmp"
+            shutil.rmtree(tmp_best, ignore_errors=True)
+            raw_model.save_pretrained(tmp_best)
+            processor.save_pretrained(tmp_best)
+            tokenizer.save_pretrained(tmp_best)
+            atomic_swap(tmp_best, best_dir)
+            logger.info(f"⭐ New Best Model! Fast Val Score: {score:.4f}. Checkpoint saved to {best_dir}")
+
+    if args.init_from and step == 0 and is_main:
+        validate_and_keep_best()  # the starting model is the one to beat
+
     stopped_early = False
     model.train()
     while step < args.max_steps and not stopped_early:
         rng = random.Random(args.seed + epoch)
         epoch += 1
-        # weighted inclusion: a clip with weight w is used in this epoch with probability w
-        keep = np.flatnonzero(np.random.RandomState(args.seed + epoch).random_sample(len(train_df)) < train_df["weight"].values)
+        # weighted sampling: a clip with weight w appears w times per epoch on average
+        w = train_df["weight"].values
+        extra = np.random.RandomState(args.seed + epoch).random_sample(len(w)) < w - np.floor(w)
+        keep = np.repeat(np.arange(len(w)), np.floor(w).astype(int) + extra)  # w=1.8 -> once, plus a second time with p=0.8
         order = keep[np.argsort(train_df["duration"].values[keep])]
         train_batches = [order[i : i + args.batch_size].tolist() for i in range(0, len(order), args.batch_size)]
         rng.shuffle(train_batches)
@@ -461,6 +585,7 @@ def main():
             batch_sampler=train_batches,
             collate_fn=collate_fn,
             num_workers=args.num_workers,
+            pin_memory=amp_on,
         )
 
         for batch in train_loader:
@@ -473,8 +598,14 @@ def main():
             ctx = model.no_sync() if (ddp and not sync_now) else contextlib.nullcontext()
             with ctx:
                 with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_on):
-                    outputs = model(input_features=input_features, attention_mask=attention_mask, labels=labels)
-                    loss = outputs.loss / args.grad_accum
+                    outputs = model(input_features=input_features, attention_mask=attention_mask, labels=labels,
+                                    output_hidden_states=aux_heads is not None)
+                    loss = outputs.loss
+                    if aux_heads is not None:
+                        aux = inter_ctc_loss(aux_heads, inter_layers, outputs.hidden_states, attention_mask, labels,
+                                             tokenizer.pad_token_id)
+                        loss = (1 - args.inter_ctc_weight) * loss + args.inter_ctc_weight * aux
+                    loss = loss / args.grad_accum
                 scaler.scale(loss).backward()
             running_loss.append(loss.item() * args.grad_accum)
             micro += 1
@@ -495,28 +626,7 @@ def main():
                     logger.info(f"Step {step:4d}/{args.max_steps} | CTC Loss: {avg_loss:.4f} | LR: {lr_curr:.2e} | Elapsed: {elapsed_min:.1f}m")
 
                 if step % args.eval_steps == 0 and is_main:
-                    logger.info(f"Running periodic fast evaluation ({len(val_df_fast)} items)...")
-                    val_metrics = evaluate(raw_model, val_loader_fast, tokenizer, val_df_fast, device)
-                    score = val_metrics["score"]
-                    tser = val_metrics["TSER"]
-                    terc = val_metrics["TER_conditional"]
-                    logger.info(f"🔥 Step {step} Validation | Score: {score:.4f} | TSER: {tser:.4f} | cond-TER: {terc:.4f} | syllable-WER: {val_metrics['syllable_WER']:.4f}")
-                    if val_loader_unc is not None:
-                        um = evaluate(raw_model, val_loader_unc, tokenizer, val_df_unc, device)
-                        logger.info(f"🔥 Step {step} Uncertain-val | Score: {um['score']:.4f} | syllable-WER: {um['syllable_WER']:.4f}")
-                        score = 0.5 * (score + um["score"])  # select on both domains
-                        logger.info(f"🔥 Step {step} Combined selection score: {score:.4f}")
-
-                    if score < best_val_score:
-                        best_val_score = score
-                        best_dir = output_dir / "best_model"
-                        tmp_best = output_dir / "best_model.tmp"
-                        shutil.rmtree(tmp_best, ignore_errors=True)
-                        raw_model.save_pretrained(tmp_best)
-                        processor.save_pretrained(tmp_best)
-                        tokenizer.save_pretrained(tmp_best)
-                        atomic_swap(tmp_best, best_dir)
-                        logger.info(f"⭐ New Best Model! Fast Val Score: {score:.4f}. Checkpoint saved to {best_dir}")
+                    validate_and_keep_best()
 
                 if ddp and step % args.eval_steps == 0:
                     dist.barrier()

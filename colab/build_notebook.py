@@ -3,6 +3,7 @@
 Run: .venv/bin/python colab/build_notebook.py
 """
 import json
+import sys
 from pathlib import Path
 
 cells = []
@@ -294,5 +295,78 @@ nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance":
                                    "language_info": {"name": "python"}},
       "nbformat": 4, "nbformat_minor": 0}
 out = Path(__file__).with_name("fongbe_v4_colab.ipynb")
+
+if "v5" in sys.argv[1:]:   # v5 = continue from v4's best model: same data, fresh schedule, lower peak lr
+    def sub(old, new):
+        hits = 0
+        for c in cells:
+            text = "".join(c["source"])
+            hits += text.count(old)
+            c["source"] = text.replace(old, new).splitlines(keepends=True)
+        assert hits, f"v5 edit found nothing: {old!r}"
+    sub("# Fongbe v4 on Google Colab: full fine-tune of w2v-BERT 2.0 from v2",
+        "# Fongbe v5 on Google Colab: continue training from the v4 best model")
+    sub("Same run as the Kaggle kernel `kaggle_v3/kernel_v4/kernel.py`: about", "Warm start from `MyDrive/fongbe_v4_colab/best_model` on about")
+    sub("lr 3e-5, then", "lr 2e-5, then")
+    sub('"--lr", "3e-5"', '"--lr", "2e-5"')
+    sub('RUN = Path("/content/drive/MyDrive/fongbe_v4_colab")', 'RUN = Path("/content/drive/MyDrive/fongbe_v5_colab")')
+    sub("MyDrive/fongbe_v4_colab/resume_state", "MyDrive/fongbe_v5_colab/resume_state")
+    sub("The checkpoints for the run live in `MyDrive/fongbe_v4_colab/`", "The checkpoints for this run live in `MyDrive/fongbe_v5_colab/`")
+    sub("MyDrive/fongbe_v4_colab/train.log", "MyDrive/fongbe_v5_colab/train.log")
+    sub('LOCAL = Path("/content/v4")', 'LOCAL = Path("/content/v5")')
+    sub('"sohaibashah/fongbe-w2vbert-v2-ckpt",\n', '\n')
+    sub('CKPT = Path(glob.glob(str(KDL / "fongbe-w2vbert-v2-ckpt/**/model.safetensors"), recursive=True)[0]).parent',
+        'CKPT = Path("/content/drive/MyDrive/fongbe_v4_colab/best_model")   # v4 step 6000\n'
+        'assert (CKPT / "model.safetensors").exists() and (CKPT / "vocab.json").exists(), f"v4 model missing: {CKPT}"')
+    sub("pip install -q kenlm", "pip install -q https://github.com/kpu/kenlm/archive/master.zip")
+    sub("sub_w2v_bert_v4_", "sub_w2v_bert_v5_")
+    out = Path(__file__).with_name("fongbe_v5_colab.ipynb")
+
+if "v5b" in sys.argv[1:]:   # v5b = v5 plus the upgraded recipe (needs "v5 v5b"); separate run folder
+    assert "v5" in sys.argv[1:], "run: build_notebook.py v5 v5b"
+    sub("# Fongbe v5 on Google Colab: continue training from the v4 best model",
+        "# Fongbe v5b on Google Colab: continue from v4 with regularisation, InterCTC and religious upsampling")
+    sub("6,000 steps at an effective batch of 16, lr 2e-5, then",
+        "12,000 steps at an effective batch of 32, lr 2.5e-5, dropout, SpecAugment, audio gain/noise, InterCTC, "
+        "religious clips weighted 1.8, then")
+    sub("fongbe_v5_colab", "fongbe_v5b_colab")
+    sub('LOCAL = Path("/content/v5")', 'LOCAL = Path("/content/v5b")')
+    sub("MAX_STEPS = 6000", "MAX_STEPS = 12000")
+    sub("EVAL_EVERY = 500", "EVAL_EVERY = 1000")
+    sub("(8, 2) if GPU_GB >= 38 else (4, 4)      # effective batch 16 either way",
+        "(8, 4) if GPU_GB >= 38 else (4, 8)      # effective batch 32 either way")
+    sub('"--lr", "2e-5", "--warmup_steps", "300"', '"--lr", "2.5e-5", "--warmup_steps", "600"')
+    sub('"--mask_time_prob", "0.05", "--num_workers", "2",',
+        '"--mask_time_prob", "0.075", "--mask_feature_prob", "0.05", "--num_workers", "2",\n'
+        '        "--dropout", "0.1", "--layerdrop", "0.05", "--augment", "--religious_weight", "1.8", "--inter_ctc_weight", "0.3",')
+    sub("sub_w2v_bert_v5_", "sub_w2v_bert_v5b_")
+    sub('# 6. Train (resumes from Drive if RUN/resume_state exists)',
+        '# 6. Train (resumes from Drive if RUN/resume_state exists)\n'
+        'assert "--inter_ctc_weight" in (CODE / "scripts" / "train_w2v_bert.py").read_text(), '
+        '"old trainer downloaded: delete /content/kaggle/fongbe-v3-code and rerun cell 4"')
+    sub("Validation|Uncertain-val|", "-val|")
+    out = Path(__file__).with_name("fongbe_v5b_colab.ipynb")
+
+if "cli" in sys.argv[1:]:   # run with `colab exec`: no browser, so no Colab secrets and no Drive API login
+    assert "v5b" in sys.argv[1:], "run: build_notebook.py v5 v5b cli"
+    sub("PURGE_DRIVE_TRASH = True", "PURGE_DRIVE_TRASH = False")
+    sub('drive.mount("/content/drive")', 'if not os.path.isdir("/content/drive/MyDrive"):   # `colab drivemount` does this\n'
+        '    drive.mount("/content/drive")')
+    sub('token = secret("KAGGLE_API_TOKEN") or secret("KAGGLE_KEY")', 'token = Path("/content/kaggle_token").read_text().strip()')
+    sub('assert token, "Add the Colab secret KAGGLE_API_TOKEN and switch its notebook access on"',
+        'assert token, "upload the Kaggle token to /content/kaggle_token"')
+    # without the Drive API, deleted checkpoints sit in the trash and still use quota: empty them first
+    sub("def drive_put_dir(src: Path, name: str, must_have: str):",
+        "def drop_dir(p: Path):\n"
+        "    for f in p.rglob(\"*\"):\n"
+        "        if f.is_file():\n"
+        "            os.truncate(f, 0)\n"
+        "    shutil.rmtree(p, ignore_errors=True)\n\n"
+        "def drive_put_dir(src: Path, name: str, must_have: str):")
+    sub("    shutil.rmtree(tmp, ignore_errors=True)\n    shutil.copytree(snap, tmp)\n    shutil.rmtree(old, ignore_errors=True)\n",
+        "    drop_dir(tmp)\n    shutil.copytree(snap, tmp)\n    drop_dir(old)\n")
+    sub("    tmp.rename(dst)\n    shutil.rmtree(old, ignore_errors=True)\n", "    tmp.rename(dst)\n    drop_dir(old)\n")
+    out = Path(__file__).with_name("fongbe_v5b_cli.ipynb")
+
 out.write_text(json.dumps(nb, indent=1, ensure_ascii=False))
 print("wrote", out)

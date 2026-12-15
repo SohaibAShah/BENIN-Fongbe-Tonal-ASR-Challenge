@@ -1,0 +1,29 @@
+{
+  "step": 6000,
+  "max_steps": 6000,
+  "done": true,
+  "best_fast_val": 0.16462734560828624,
+  "full_val": {
+    "score": 0.13335729746928143,
+    "TSER": 0.16350425768233987,
+    "TER_conditional": 0.06301439030547841,
+    "segmental_SER_without_tones": 0.10753733185240034,
+    "matched_syllable_rate": 0.9165586819696409,
+    "TER_per_tone": {
+      "falling": 0.875,
+      "high": 0.0712,
+      "low": 0.1866,
+      "low+high": 1.0,
+      "rising": 0.0923,
+      "unmarked": 0.051
+    },
+    "counts": {
+      "ref_syllables": 64824,
+      "tonal_distance": 10599,
+      "segmental_distance": 6971,
+      "matched": 59415,
+      "wrong_tone": 3744
+    },
+    "syllable_WER": 0.16350425768233987
+  }
+}

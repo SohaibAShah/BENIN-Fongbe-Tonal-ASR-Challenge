@@ -46,3 +46,11 @@ runs/
 .pytest_cache/
 .ipynb_checkpoints/
 .*.tar.done
+
+# Kaggle staging copies & run outputs
+kaggle_v3/staging/
+kaggle_v3/out_*/
+kaggle_v3/*.txt
+
+# Chunked inference logs
+submissions/v4/int8_chunks/

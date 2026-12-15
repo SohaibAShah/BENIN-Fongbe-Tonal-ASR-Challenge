@@ -209,3 +209,54 @@ Once the v3 model achieves the target sub-2.00 accuracy on the leaderboard, the 
 - User uploaded `289C3Vfc` = 0.095808295 (taken to be `sub_w2v_bert_v4_int8_lm_beam64.csv`; file name not shown in the screenshot). vs `axhpAiDq` (PyTorch v4) 0.095197475: +0.00061 (+0.64% relative). Submissions 9/100.
 - Final selection: page asks for 2, only `axhpAiDq` ticked. Second: `289C3Vfc` (the only submission from a system checked against the frugality limits). User confirmed both selected and saved (`axhpAiDq`, `289C3Vfc`).
 
+## UPDATE 2026-11-28 12:30 +08: v5 notebook built, run NOT started
+
+- `colab/fongbe_v5_colab.ipynb` (`.venv/bin/python colab/build_notebook.py v5`): warm start from Drive `fongbe_v4_colab/best_model`, same data, 6,000 steps, lr 2e-5, run folder `MyDrive/fongbe_v5_colab/`, outputs `sub_w2v_bert_v5_*.csv`; kenlm now installed from the GitHub archive (untested on Colab).
+- Why: v4 was still improving at its last eval (fast val 0.1662 at step 5500, 0.1646 at 6000). Gain from v5 is not guaranteed.
+- Compare v5 against v4 fast val 0.1646 and full val 0.1334 (the fresh run saves its first eval as "best" even if worse than v4).
+- Needs about 5 h of T4 GPU for training plus test inference, and about 12 GB free on Drive.
+- Committed earlier work: `26c871a` on branch `v4-training-and-frugal-int8` (not pushed). v5 changes are uncommitted.
+
+## UPDATE 2026-11-30 13:30 +08: external audit checked, trainer fixes applied (uncommitted, not yet on Kaggle/Colab)
+
+v4 error audit (`scripts/audit_errors.py`, 400 reliable + 300 uncertain >15 s, clean LM a0.5 b1.0 beam64; summary `models/audit/v4_errors_summary.txt`; RTF not measured):
+- sylWER 0.1362 / 0.2549; sqrt(N)-weighted per-utterance WER 0.1336 / 0.2682.
+- Reliable errors: letters 31.6%, deletions 20.3%, tone-only 35.2% (hyp unmarked 17.8, ref unmarked 13.9, both marked 3.5), insertions 12.9%.
+- Blank-penalty sweep -1..+2: best change within 0.001 on one domain and worse on the other. No gain.
+
+Facts found:
+- **SpecAugment was never active in v4** (`apply_spec_augment=false` in the config), and dropout/layerdrop were 0.
+- Clips >15 s: reliable 0.2 h, religious ~0 h, uncertain 28.7 h.
+- Unmarked-syllable share: reliable 0.533, religious 0.516, uncertain 0.546.
+- All 9 religious books were trained on by v2/v4, so a held-out-book score from a warm start is contaminated.
+- The full LM (`models/lm/fongbe_3gram.arpa`) corpus includes 100% of uncertain transcripts.
+- Licences (HF, 2026-11-30): mms CC-BY-NC (not allowed); omniASR-CTC-300M/1B Apache-2.0; AfriHuBERT "cc" (unspecified), AfriHuBERT-xlarge Apache-2.0.
+- Rules allow "automatic filtering and weighting" of uncertain data; **relabelling is not mentioned: ask the organisers first.**
+
+`scripts/train_w2v_bert.py` (smoke test + resume passed on the RTX 4050, 20 layers frozen):
+- Always: padded frames trimmed in evaluate; selection on sqrt(N)-weighted syllable WER; step-0 baseline eval on warm start; held-out long uncertain clips excluded from training; val threshold fixed at 15 s.
+- New flags, default off: --dropout --layerdrop --mask_feature_prob --augment --religious_weight --inter_ctc_weight --rel_val_books. --mask_time_prob now really masks.
+- Not done: EMA, re-toning script, clean-only LM, vocab change.
+- Selection scores are not comparable with v4's logged 0.1646.
+
+## UPDATE 2026-11-30 13:35 +08: upgraded v5b ready, NOT started
+
+- Private dataset `sohaibashah/fongbe-v3-code` re-versioned with the new trainer (other files unchanged).
+- Notebook `colab/fongbe_v5b_colab.ipynb` (`build_notebook.py v5 v5b`): warm start from v4, 12,000 steps, effective batch 32 (T4: 4 x 8), lr 2.5e-5, warmup 600, eval every 1000, dropout 0.1, layerdrop 0.05, SpecAugment 0.075 time / 0.05 feature, gain/noise, religious weight 1.8, InterCTC 0.3 on layers 8 and 16; run folder `MyDrive/fongbe_v5b_colab/`.
+- max_seconds stays 15: the filtered uncertain list has no clip over 15 s, so raising it adds only 48 clips.
+- About 3.1 epochs (122k weighted clips per epoch). Time estimate about 20+ T4 hours (extrapolated from v4).
+- Local check (full CSVs, 20 layers frozen, 1 step): v4 baseline reliable (8 clips only) and uncertain150 weighted sylWER 0.2432, unweighted 0.2369; uncertain old score 0.2010 matches v4's log (0.2009). Unfrozen training at batch 4 with InterCTC on a T4 is untested.
+- Do not resume the plain v5 notebook with the new trainer: its best-score scale changed.
+
+## UPDATE 2026-12-08 13:20 +08: rank 204; v5b not started
+
+- Leaderboard (user screenshot): us 0.095197475, rank 204, 9 submissions. Rank 1 AminKaka 0.059944061, rank 10 0.065628842.
+- Drive `fongbe_v5b_colab/` holds only the notebook (no train.log, no checkpoints): v5b has not trained.
+- Beating rank 1 needs 37% lower error in under 6 days (deadline 2026-12-13 22:00 UTC): not realistic. Aim: best own score with one verified frugal submission.
+
+## UPDATE 2026-12-08 13:35 +08: v5b Colab CLI launcher ready, NOT started
+
+- Run in the user's terminal: `bash colab/start_v5b_cli.sh` (default L4). It creates session `v5b`, uploads `~/.kaggle/access_token`, runs `colab drivemount` (user approval), then `colab exec` of `colab/fongbe_v5b_cli.ipynb` in the background; log `colab/run_v5b/exec.log`; releases the VM after the last cell. Re-running resumes from Drive.
+- CLI notebook (`build_notebook.py v5 v5b cli`): token from file instead of Colab secrets, no Drive API purge; replaced checkpoints are truncated before deletion. Checkpoint swap tested locally; not yet run on Colab.
+- `colab usage` at 13:20: 88.33 units, 2.73/hr from 1 other active L4 session (`gpu-l4-s-ase1b0-6yl45ot82k0b`, not started by this work; not touched).
+
